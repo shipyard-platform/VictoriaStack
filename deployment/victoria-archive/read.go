@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +21,9 @@ const (
 )
 
 type readGateway struct {
-	root  *os.Root
-	users []basicUser
+	root     *os.Root
+	users    []basicUser
+	listSlot chan struct{}
 }
 
 type batchItem struct {
@@ -50,7 +50,7 @@ func directoryBeforeCursor(dir, after string) bool {
 }
 
 func newReadGateway(root *os.Root, users []basicUser) *readGateway {
-	return &readGateway{root: root, users: users}
+	return &readGateway{root: root, users: users, listSlot: make(chan struct{}, 1)}
 }
 
 func (g *readGateway) authorized(r *http.Request) bool {
@@ -106,7 +106,7 @@ func (g *readGateway) handleList(w http.ResponseWriter, r *http.Request) {
 	var signals []string
 	switch sigParam {
 	case "":
-		signals = []string{"metrics", "logs", "traces"}
+		signals = []string{"logs", "metrics", "traces"}
 	case "metrics", "logs", "traces":
 		signals = []string{sigParam}
 	default:
@@ -129,78 +129,67 @@ func (g *readGateway) handleList(w http.ResponseWriter, r *http.Request) {
 	after := strings.TrimSpace(q.Get("after"))
 	cutoff := time.Now().Add(-settleAge)
 
-	type candidate struct {
-		signal string
-		key    string
+	select {
+	case g.listSlot <- struct{}{}:
+		defer func() { <-g.listSlot }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "archive listing busy", http.StatusServiceUnavailable)
+		return
 	}
-	var candidates []candidate
-	rootFS := g.root.FS()
 
+	items := make([]batchItem, 0, limit)
+	hasMore := false
+	rootFS := g.root.FS()
 	for _, sig := range signals {
-		if _, err := fs.Stat(rootFS, sig); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
+		// Batch keys use fixed-width date partitions and sort in traversal order.
+		err := fs.WalkDir(rootFS, sig, func(key string, entry fs.DirEntry, walkErr error) error {
+			if err := r.Context().Err(); err != nil {
+				return err
 			}
-			http.Error(w, "archive unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		err := fs.WalkDir(rootFS, sig, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
+				if key == sig && errors.Is(walkErr, fs.ErrNotExist) {
+					return nil
+				}
 				return walkErr
 			}
-			if d.IsDir() {
-				if directoryBeforeCursor(p, after) {
+			if entry.IsDir() {
+				if directoryBeforeCursor(key, after) {
 					return fs.SkipDir
 				}
 				return nil
 			}
-			if !strings.HasSuffix(p, ".batch") {
+			if key <= after || !strings.HasSuffix(key, ".batch") {
 				return nil
 			}
-			if after != "" && p <= after {
-				return nil
-			}
-			info, err := d.Info()
+			info, err := entry.Info()
 			if err != nil {
 				return err
 			}
 			if info.ModTime().After(cutoff) {
 				return nil
 			}
-			candidates = append(candidates, candidate{signal: sig, key: p})
+			if len(items) == limit {
+				hasMore = true
+				return fs.SkipAll
+			}
+			hdr, err := g.readBatchHeader(key)
+			if err != nil {
+				return err
+			}
+			items = append(items, batchItem{
+				Key: key, Signal: sig, ReceivedAt: hdr.ReceivedAt, Path: hdr.Path,
+				Size: hdr.Size, SHA256: hdr.SHA256, Headers: hdr.Headers,
+			})
 			return nil
 		})
 		if err != nil {
 			http.Error(w, "archive unavailable", http.StatusServiceUnavailable)
 			return
 		}
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].key < candidates[j].key
-	})
-
-	items := make([]batchItem, 0, min(limit, len(candidates)))
-	hasMore := false
-	for i, c := range candidates {
-		if len(items) >= limit {
-			hasMore = i < len(candidates)
+		if hasMore {
 			break
 		}
-		hdr, err := g.readBatchHeader(c.key)
-		if err != nil {
-			http.Error(w, "archive unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		items = append(items, batchItem{
-			Key:        c.key,
-			Signal:     c.signal,
-			ReceivedAt: hdr.ReceivedAt,
-			Path:       hdr.Path,
-			Size:       hdr.Size,
-			SHA256:     hdr.SHA256,
-			Headers:    hdr.Headers,
-		})
 	}
 
 	resp := listBatchesResponse{
