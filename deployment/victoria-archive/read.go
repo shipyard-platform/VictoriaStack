@@ -29,6 +29,8 @@ type readGateway struct {
 type batchItem struct {
 	Key        string      `json:"key"`
 	Signal     string      `json:"signal"`
+	Version    int         `json:"version,omitempty"`
+	Count      int         `json:"count,omitempty"`
 	ReceivedAt time.Time   `json:"received_at"`
 	Path       string      `json:"path"`
 	Size       int         `json:"size"`
@@ -195,6 +197,8 @@ func (g *readGateway) handleList(w http.ResponseWriter, r *http.Request) {
 		items = append(items, batchItem{
 			Key:        c.key,
 			Signal:     c.signal,
+			Version:    hdr.Version,
+			Count:      hdr.Count,
 			ReceivedAt: hdr.ReceivedAt,
 			Path:       hdr.Path,
 			Size:       hdr.Size,
@@ -243,6 +247,9 @@ func (g *readGateway) readBatchHeader(key string) (*archiveHeader, error) {
 	if err := json.Unmarshal(line, &hdr); err != nil {
 		return nil, err
 	}
+	if hdr.Version != 1 && hdr.Version != 2 {
+		return nil, errors.New("unsupported archive version")
+	}
 	return &hdr, nil
 }
 
@@ -274,7 +281,7 @@ func (g *readGateway) handleDownload(w http.ResponseWriter, r *http.Request, raw
 		return
 	}
 	var hdr archiveHeader
-	if err := json.Unmarshal(line, &hdr); err != nil {
+	if err := json.Unmarshal(line, &hdr); err != nil || (hdr.Version != 1 && hdr.Version != 2) {
 		http.Error(w, "corrupt batch header", http.StatusConflict)
 		return
 	}

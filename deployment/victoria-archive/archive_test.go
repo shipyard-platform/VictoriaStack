@@ -455,3 +455,221 @@ func TestDirectoryBeforeCursor(t *testing.T) {
 		}
 	}
 }
+
+func findBatchFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	var files []string
+	if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(p, ".batch") {
+			files = append(files, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func parseBatchFile(t *testing.T, filePath string) (archiveHeader, []byte) {
+	t.Helper()
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.IndexByte(raw, '\n')
+	if idx <= 0 {
+		t.Fatalf("missing header newline in %s", filePath)
+	}
+	var hdr archiveHeader
+	if err := json.Unmarshal(raw[:idx], &hdr); err != nil {
+		t.Fatal(err)
+	}
+	return hdr, raw[idx+1:]
+}
+
+func TestBatchCoalescingBySizeThreshold(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	gw := newGatewayWithBatching(root, 4, nil, 20, 10*time.Second)
+	defer func() { _ = gw.Close() }()
+
+	post := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/insert/jsonline", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("expected 204, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	post("{\"a\":1}\n")
+	post("{\"a\":2}\n")
+	if got := findBatchFiles(t, dir); len(got) != 0 {
+		t.Fatalf("expected 0 files before threshold, got %d", len(got))
+	}
+
+	post("{\"a\":3}\n")
+	files := findBatchFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("expected 1 coalesced bundle after threshold, got %d", len(files))
+	}
+	hdr, payload := parseBatchFile(t, files[0])
+	if hdr.Version != 2 || hdr.Signal != "logs" || hdr.Count != 3 || len(hdr.Entries) != 3 {
+		t.Fatalf("unexpected v2 header: %+v", hdr)
+	}
+	wantPayload := "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"
+	if string(payload) != wantPayload || hdr.Size != len(wantPayload) {
+		t.Fatalf("unexpected payload %q (size=%d)", string(payload), hdr.Size)
+	}
+	sum := sha256.Sum256([]byte(wantPayload))
+	if hdr.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("bundle sha256 mismatch: got %s", hdr.SHA256)
+	}
+}
+
+func TestBatchCoalescingByFlushInterval(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	gw := newGatewayWithBatching(root, 4, nil, 1<<20, 40*time.Millisecond)
+	defer func() { _ = gw.Close() }()
+
+	for _, body := range []string{"m1", "m2"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		req.Header.Set("Content-Encoding", "snappy")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("expected 204, got %d", rec.Code)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var files []string
+	for time.Now().Before(deadline) {
+		files = findBatchFiles(t, dir)
+		if len(files) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(files) != 1 {
+		t.Fatalf("expected timer flush to write 1 bundle, got %d", len(files))
+	}
+	hdr, payload := parseBatchFile(t, files[0])
+	if hdr.Version != 2 || hdr.Count != 2 || string(payload) != "m1m2" {
+		t.Fatalf("unexpected timer-flushed bundle: hdr=%+v payload=%q", hdr, string(payload))
+	}
+}
+
+func TestBatchCoalescingCloseFlushesPending(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	gw := newGatewayWithBatching(root, 4, nil, 1<<20, 10*time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if got := findBatchFiles(t, dir); len(got) != 0 {
+		t.Fatalf("expected pending item buffered before Close, got %d files", len(got))
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	files := findBatchFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("expected Close to flush 1 bundle, got %d", len(files))
+	}
+	hdr, payload := parseBatchFile(t, files[0])
+	if hdr.Version != 2 || hdr.Signal != "traces" || hdr.Count != 1 || string(payload) != "{}" {
+		t.Fatalf("unexpected flushed trace bundle: hdr=%+v payload=%q", hdr, string(payload))
+	}
+}
+
+func TestReadGatewayAcceptsV2AndRejectsUnknownVersion(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	gw := newGatewayWithBatching(root, 4, nil, 1<<20, 10*time.Second)
+	for _, body := range []string{"{\"l\":1}\n", "{\"l\":2}\n"} {
+		req := httptest.NewRequest(http.MethodPost, "/insert/jsonline", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("expected 204, got %d", rec.Code)
+		}
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-5 * time.Second)
+	for _, f := range findBatchFiles(t, dir) {
+		if err := os.Chtimes(f, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rg := newReadGateway(root, nil)
+	listRec := httptest.NewRecorder()
+	rg.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/archive/v1/batches?signal=logs", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listed listBatchesResponse
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Batches) != 1 || listed.Batches[0].Version != 2 || listed.Batches[0].Count != 2 {
+		t.Fatalf("expected v2 bundle with count=2, got %+v", listed)
+	}
+
+	dlRec := httptest.NewRecorder()
+	rg.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/archive/v1/batches/download?key="+listed.Batches[0].Key, nil))
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download v2 got %d: %s", dlRec.Code, dlRec.Body.String())
+	}
+
+	badDir := filepath.Join(dir, "logs", "2026", "01", "01", "00")
+	if err := os.MkdirAll(badDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	badFile := filepath.Join(badDir, "000000.000000000-bad.batch")
+	if err := os.WriteFile(badFile, []byte(`{"version":99,"path":"/insert/jsonline","size":1,"sha256":"x"}`+"\nx"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badDlRec := httptest.NewRecorder()
+	rg.ServeHTTP(badDlRec, httptest.NewRequest(http.MethodGet, "/archive/v1/batches/download?key=logs/2026/01/01/00/000000.000000000-bad.batch", nil))
+	if badDlRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for version 99, got %d", badDlRec.Code)
+	}
+}
