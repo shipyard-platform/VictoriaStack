@@ -384,6 +384,39 @@ func TestReadArchiveListAndDownload(t *testing.T) {
 		t.Fatalf("unexpected list response: %+v", listed)
 	}
 
+	requestPage := func(query string) listBatchesResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/archive/v1/batches?limit=1"+query, nil)
+		req.SetBasicAuth("obs-archive-reader", "ro-password")
+		rec := httptest.NewRecorder()
+		rg.ServeHTTP(rec, req)
+		var page listBatchesResponse
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page got %d: %s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	first := requestPage("")
+	if len(first.Batches) != 1 || first.Batches[0].Signal != "logs" || !first.HasMore {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	second := requestPage("&after=" + first.NextCursor)
+	if len(second.Batches) != 1 || second.Batches[0].Signal != "metrics" || second.HasMore {
+		t.Fatalf("unexpected second page: %+v", second)
+	}
+	gateRequest := httptest.NewRequest(http.MethodGet, "/archive/v1/batches", nil)
+	gateRequest.SetBasicAuth("obs-archive-reader", "ro-password")
+	gateResponse := httptest.NewRecorder()
+	rg.listSlot <- struct{}{}
+	rg.ServeHTTP(gateResponse, gateRequest)
+	<-rg.listSlot
+	if gateResponse.Code != http.StatusServiceUnavailable || gateResponse.Header().Get("Retry-After") != "1" {
+		t.Fatalf("unexpected busy response: %d", gateResponse.Code)
+	}
+
 	// Download by key and verify X-Archive-SHA256 + body.
 	dlReq := httptest.NewRequest(http.MethodGet, "/archive/v1/batches/download?key="+listed.Batches[0].Key, nil)
 	dlReq.SetBasicAuth("obs-archive-reader", "ro-password")
