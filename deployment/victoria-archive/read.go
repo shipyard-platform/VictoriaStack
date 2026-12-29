@@ -3,12 +3,12 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,13 +21,16 @@ const (
 )
 
 type readGateway struct {
-	root  *os.Root
-	users []basicUser
+	root     *os.Root
+	users    []basicUser
+	listSlot chan struct{}
 }
 
 type batchItem struct {
 	Key        string      `json:"key"`
 	Signal     string      `json:"signal"`
+	Version    int         `json:"version,omitempty"`
+	Count      int         `json:"count,omitempty"`
 	ReceivedAt time.Time   `json:"received_at"`
 	Path       string      `json:"path"`
 	Size       int         `json:"size"`
@@ -42,7 +45,7 @@ type listBatchesResponse struct {
 }
 
 func newReadGateway(root *os.Root, users []basicUser) *readGateway {
-	return &readGateway{root: root, users: users}
+	return &readGateway{root: root, users: users, listSlot: make(chan struct{}, 1)}
 }
 
 func (g *readGateway) authorized(r *http.Request) bool {
@@ -98,7 +101,7 @@ func (g *readGateway) handleList(w http.ResponseWriter, r *http.Request) {
 	var signals []string
 	switch sigParam {
 	case "":
-		signals = []string{"metrics", "logs", "traces"}
+		signals = []string{"logs", "metrics", "traces"}
 	case "metrics", "logs", "traces":
 		signals = []string{sigParam}
 	default:
@@ -121,60 +124,65 @@ func (g *readGateway) handleList(w http.ResponseWriter, r *http.Request) {
 	after := strings.TrimSpace(q.Get("after"))
 	cutoff := time.Now().Add(-settleAge)
 
-	type candidate struct {
-		signal string
-		key    string
+	select {
+	case g.listSlot <- struct{}{}:
+		defer func() { <-g.listSlot }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "archive listing busy", http.StatusServiceUnavailable)
+		return
 	}
-	var candidates []candidate
-	rootFS := g.root.FS()
 
+	items := make([]batchItem, 0, limit)
+	hasMore := false
+	rootFS := g.root.FS()
 	for _, sig := range signals {
-		if _, err := fs.Stat(rootFS, sig); err != nil {
-			continue
-		}
-		_ = fs.WalkDir(rootFS, sig, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil || d.IsDir() {
+		// Batch keys use fixed-width date partitions and sort in traversal order.
+		err := fs.WalkDir(rootFS, sig, func(key string, entry fs.DirEntry, walkErr error) error {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+			if walkErr != nil {
+				if errors.Is(walkErr, fs.ErrNotExist) {
+					return nil
+				}
+				return walkErr
+			}
+			if entry.IsDir() {
+				if key+"/" < after && !strings.HasPrefix(after, key+"/") {
+					return fs.SkipDir
+				}
 				return nil
 			}
-			if !strings.HasSuffix(p, ".batch") {
+			if key <= after || !strings.HasSuffix(key, ".batch") {
 				return nil
 			}
-			if after != "" && p <= after {
-				return nil
-			}
-			info, err := d.Info()
+			info, err := entry.Info()
 			if err != nil || info.Size() == 0 || info.ModTime().After(cutoff) {
 				return nil
 			}
-			candidates = append(candidates, candidate{signal: sig, key: p})
+			hdr, err := g.readBatchHeader(key)
+			if err != nil {
+				return nil
+			}
+			if len(items) == limit {
+				hasMore = true
+				return fs.SkipAll
+			}
+			items = append(items, batchItem{
+				Key: key, Signal: sig, Version: hdr.Version, Count: hdr.Count,
+				ReceivedAt: hdr.ReceivedAt, Path: hdr.Path,
+				Size: hdr.Size, SHA256: hdr.SHA256, Headers: hdr.Headers,
+			})
 			return nil
 		})
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].key < candidates[j].key
-	})
-
-	items := make([]batchItem, 0, min(limit, len(candidates)))
-	hasMore := false
-	for i, c := range candidates {
-		hdr, err := g.readBatchHeader(c.key)
 		if err != nil {
-			continue
+			http.Error(w, "archive unavailable", http.StatusServiceUnavailable)
+			return
 		}
-		if len(items) >= limit {
-			hasMore = i < len(candidates)
+		if hasMore {
 			break
 		}
-		items = append(items, batchItem{
-			Key:        c.key,
-			Signal:     c.signal,
-			ReceivedAt: hdr.ReceivedAt,
-			Path:       hdr.Path,
-			Size:       hdr.Size,
-			SHA256:     hdr.SHA256,
-			Headers:    hdr.Headers,
-		})
 	}
 
 	resp := listBatchesResponse{
@@ -217,6 +225,9 @@ func (g *readGateway) readBatchHeader(key string) (*archiveHeader, error) {
 	if err := json.Unmarshal(line, &hdr); err != nil {
 		return nil, err
 	}
+	if hdr.Version != 1 && hdr.Version != 2 {
+		return nil, errors.New("unsupported archive version")
+	}
 	return &hdr, nil
 }
 
@@ -248,7 +259,7 @@ func (g *readGateway) handleDownload(w http.ResponseWriter, r *http.Request, raw
 		return
 	}
 	var hdr archiveHeader
-	if err := json.Unmarshal(line, &hdr); err != nil {
+	if err := json.Unmarshal(line, &hdr); err != nil || (hdr.Version != 1 && hdr.Version != 2) {
 		http.Error(w, "corrupt batch header", http.StatusConflict)
 		return
 	}
